@@ -56,3 +56,25 @@ The script will:
 ```
 ./pre-edit.sh episode.wav
 ```
+
+# GarageBand Shortcut
+
+Run `pre-edit.sh` on the audio in your currently open GarageBand project, remove the original region, and drop the processed WAV onto Track 1 at bar 1.
+
+## Files
+- `Pre-Edit GarageBand.shortcut` — signed Apple Shortcut ready to import
+- `pre-edit-garageband.sh` — extracts the newest recording from `<project>.band/Media/Audio Files/`, converts AIFF/CAF to WAV if needed (preserving mono/stereo, sample rate, and bit depth), runs `pre-edit.sh`, saves `<project>-stripped.wav` next to the `.band` project, and replaces the audio in GarageBand
+- `garageband-ui.swift` — macOS Accessibility and native drag-and-drop helper (compiled into `GarageBandPreEdit.app` so it gets its own clean permission entry)
+- `build-shortcut.sh` — installs the runtime scripts and `GarageBandPreEdit.app` to `~/.local/share/process_audio` (outside `~/Documents` so macOS TCC doesn't block Shortcuts) and regenerates/signs `Pre-Edit GarageBand.shortcut`
+
+## Setup
+1. Double-click `Pre-Edit GarageBand.shortcut` to add it to Apple Shortcuts (if you update the scripts later, run `./build-shortcut.sh` to refresh `~/.local/share/process_audio`).
+2. Run **Pre-Edit GarageBand** once with GarageBand open: macOS will prompt for **GarageBandPreEdit** and add it to **System Settings > Privacy & Security > Device Control and Data Access** *(called **Accessibility** on older macOS)*. Toggle **GarageBandPreEdit** on (or add `~/.local/share/process_audio/GarageBandPreEdit.app` manually with **`+`**).
+3. If you save GarageBand `.band` projects inside `~/Documents`, `~/Desktop`, or `~/Downloads`, also enable **Shortcuts** under **System Settings > Privacy & Security > Full Disk Access**.
+4. In **Shortcuts > Settings > Advanced**, enable **Allow Running Scripts** if prompted.
+5. *(Optional)* Add a button for it to Control Center or the menu bar: open **Control Center** → **Edit Controls** → **Shortcuts** → **Run Shortcut** (choose **Pre-Edit GarageBand**) and drag it to the menu bar, or run it via **Spotlight** (`Cmd+Space`).
+
+## Usage
+1. Record your track in GarageBand and make sure the project has been saved at least once (`Cmd+S`).
+2. Run **Pre-Edit GarageBand** from Spotlight (`Cmd+Space`), Control Center / menu bar, a keyboard shortcut, or the Shortcuts app.
+3. The shortcut saves the project, processes the recorded audio, replaces the region in GarageBand at bar 1, saves again, and shows a notification with how much silence was stripped.
