@@ -49,7 +49,7 @@ The script will:
 - Shorten each long silence to 1.2 seconds, including leading and trailing silence. Each cut in the middle of the file gets a 10 ms crossfade.
 - Compress with `acompressor=threshold=-21dB:ratio=3:attack=10:release=100`
 - Measure and normalize to `-19 LUFS` in the same way as `compress-audio.sh`
-- Write the result next to the source file as `<name>-stripped.wav` (16-bit WAV PCM, input sample rate)
+- Write the result next to the source file as `<name>-stripped.wav` (WAV, preserving the input audio codec, sample rate, and channels/channel layout)
 - Report how many seconds of audio were removed
 
 ## Example

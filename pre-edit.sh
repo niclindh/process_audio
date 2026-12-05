@@ -11,7 +11,7 @@
 # Step 4: Normalize to -19 LUFS. When loudnorm would use linear mode, apply the
 #         same gain with volume. Otherwise run the second loudnorm pass.
 #
-# Output: <source directory>/<name>-stripped.wav (WAV, PCM)
+# Output: <source directory>/<name>-stripped.wav (WAV, same format as input)
 # The script also reports how many seconds of audio were removed.
 
 # Check arguments
@@ -72,18 +72,45 @@ if ! [[ "$ORIG_DURATION" =~ ^[0-9]+([.][0-9]+)?$ ]]; then
     exit 1
 fi
 
-# Original sample rate. The loudnorm filter upsamples to 192 kHz when it uses
-# dynamic mode, so the output sample rate must be forced back to the input rate.
+# Original audio format (sample rate, channels/layout, codec).
+# The loudnorm filter upsamples to 192 kHz when it uses dynamic mode, and
+# ffmpeg defaults to pcm_s16le for WAV output, so all format parameters are
+# preserved explicitly.
 SAMPLE_RATE="$(ffprobe -v error -select_streams a:0 -show_entries stream=sample_rate -of default=nw=1:nk=1 "$INPUT_FILE")"
 if ! [[ "$SAMPLE_RATE" =~ ^[0-9]+$ ]]; then
     echo "Error: Could not determine the sample rate of '$INPUT_FILE'."
     exit 1
 fi
 
+CHANNELS="$(ffprobe -v error -select_streams a:0 -show_entries stream=channels -of default=nw=1:nk=1 "$INPUT_FILE")"
+if ! [[ "$CHANNELS" =~ ^[0-9]+$ ]] || [ "$CHANNELS" -lt 1 ]; then
+    echo "Error: Could not determine the channel count of '$INPUT_FILE'."
+    exit 1
+fi
+
+CHANNEL_LAYOUT="$(ffprobe -v error -select_streams a:0 -show_entries stream=channel_layout -of default=nw=1:nk=1 "$INPUT_FILE")"
+if [ -n "$CHANNEL_LAYOUT" ] && [ "$CHANNEL_LAYOUT" != "unknown" ] && [ "$CHANNEL_LAYOUT" != "N/A" ]; then
+    CHANNEL_ARGS=(-ch_layout "$CHANNEL_LAYOUT")
+    CHANNEL_DESC="${CHANNEL_LAYOUT} (${CHANNELS} ch)"
+else
+    CHANNEL_ARGS=(-ac "$CHANNELS")
+    case "$CHANNELS" in
+        1) CHANNEL_DESC="mono (1 ch)" ;;
+        2) CHANNEL_DESC="stereo (2 ch)" ;;
+        *) CHANNEL_DESC="${CHANNELS} ch" ;;
+    esac
+fi
+
+AUDIO_CODEC="$(ffprobe -v error -select_streams a:0 -show_entries stream=codec_name -of default=nw=1:nk=1 "$INPUT_FILE")"
+if ! [[ "$AUDIO_CODEC" =~ ^[a-zA-Z0-9_]+$ ]]; then
+    echo "Error: Could not determine the audio codec of '$INPUT_FILE'."
+    exit 1
+fi
+
 echo "Input file:        $INPUT_FILE"
 echo "Output file:       $OUTPUT_FILE"
 echo "Original duration: ${ORIG_DURATION}s"
-echo "Sample rate:       ${SAMPLE_RATE} Hz"
+echo "Audio format:      ${AUDIO_CODEC}, ${SAMPLE_RATE} Hz, ${CHANNEL_DESC}"
 echo ""
 
 # Step 1: Find silences longer than SILENCE_DURATION seconds
@@ -160,8 +187,8 @@ fi
 echo "Step 2: Cutting silences (${CUT_COUNT} cuts with ${CROSSFADE_DURATION}s crossfade) and compressing..."
 ffmpeg -hide_banner -loglevel error -y -i "$INPUT_FILE" \
     -/filter_complex "$TEMP_GRAPH" -map "[out]" \
-    -ar "$SAMPLE_RATE" \
-    -c:a pcm_s16le -f wav "$TEMP_STRIPPED"
+    -ar "$SAMPLE_RATE" "${CHANNEL_ARGS[@]}" \
+    -c:a "$AUDIO_CODEC" -rf64 auto -f wav "$TEMP_STRIPPED"
 
 if [ $? -ne 0 ]; then
     echo "Error: Silence removal or compression failed."
@@ -214,20 +241,21 @@ LINEAR="$(awk -v g="$GAIN" -v tp="$INPUT_TP" -v lra="$INPUT_LRA" -v ttp="$TARGET
 
 echo "Measured: I=${INPUT_I} LUFS, LRA=${INPUT_LRA} LU, TP=${INPUT_TP} dBTP"
 
-# Step 4: Loudness normalization, write WAV PCM
+# Step 4: Loudness normalization, write WAV preserving the original audio format
 if [ "$LINEAR" = "1" ]; then
     # Linear mode is one gain change. volume applies it at the input sample
     # rate, without loudnorm's resampling to 192 kHz and back.
     echo "Step 4: Applying linear loudness normalization (${GAIN} dB)..."
     ffmpeg -hide_banner -loglevel error -y -i "$TEMP_STRIPPED" \
         -af "volume=${GAIN}dB" \
-        -c:a pcm_s16le "$OUTPUT_FILE"
+        -ar "$SAMPLE_RATE" "${CHANNEL_ARGS[@]}" \
+        -c:a "$AUDIO_CODEC" -rf64 auto "$OUTPUT_FILE"
 else
     echo "Step 4: Applying dynamic loudness normalization (loudnorm)..."
     ffmpeg -hide_banner -loglevel error -y -i "$TEMP_STRIPPED" \
         -af "loudnorm=I=${TARGET_LUFS}:TP=${TARGET_TP}:LRA=${TARGET_LRA}:measured_I=${INPUT_I}:measured_LRA=${INPUT_LRA}:measured_TP=${INPUT_TP}:measured_thresh=${INPUT_THRESH}:offset=${TARGET_OFFSET}" \
-        -ar "$SAMPLE_RATE" \
-        -c:a pcm_s16le "$OUTPUT_FILE"
+        -ar "$SAMPLE_RATE" "${CHANNEL_ARGS[@]}" \
+        -c:a "$AUDIO_CODEC" -rf64 auto "$OUTPUT_FILE"
 fi
 
 if [ $? -ne 0 ]; then
