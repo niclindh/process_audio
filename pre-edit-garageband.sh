@@ -35,11 +35,10 @@ for cmd in ffmpeg ffprobe; do
     fi
 done
 
-# Build GarageBandPreEdit.app on first run or when garageband-ui.swift changes.
-# Wrapping the helper in a real .app bundle and launching it via `open` gives
-# it its own TCC identity in System Settings > Privacy & Security > Device
-# Control and Data Access, independent of how the Shortcut was triggered.
-if [ ! -x "$UI_BIN" ] || [ "$UI_SOURCE" -nt "$UI_BIN" ]; then
+# Build GarageBandPreEdit.app only if missing (rebuilding changes the ad-hoc
+# code signature and invalidates macOS Device Control permission; use
+# build-shortcut.sh to intentionally rebuild).
+if [ ! -x "$UI_BIN" ]; then
     if ! command -v swiftc >/dev/null 2>&1; then
         echo "Error: swiftc is required to build GarageBandPreEdit.app." >&2
         exit 1
@@ -94,7 +93,14 @@ run_ui() {
     local status_file="$WORK_DIR/ui.status"
     rm -f "$out_file" "$err_file" "$status_file"
 
-    open -W -n "$UI_APP" --args --out "$out_file" --err "$err_file" --status "$status_file" "$@"
+    open -W -n "$UI_APP" --args --out "$out_file" --err "$err_file" --status "$status_file" "$@" 2>/dev/null || true
+
+    # If `open -W` returned early ("Unable to block on application"), wait briefly for status_file
+    local waited=0
+    while [ ! -f "$status_file" ] && [ "$waited" -lt 100 ]; do
+        sleep 0.1
+        waited=$((waited + 1))
+    done
 
     if [ -s "$err_file" ]; then
         cat "$err_file" >&2

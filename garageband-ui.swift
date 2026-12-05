@@ -237,7 +237,7 @@ func walkAX(_ root: AXUIElement, maxDepth: Int = 14, visit: (AXUIElement, Int) -
 func findTracksGeometry(in window: AXUIElement) -> TracksGeometry {
     var tracksContentsEl: AXUIElement?
     var tracksContentsScrollArea: AXUIElement?
-    var firstTrackBgRect: CGRect?
+    var firstTrackRect: CGRect?
     var tracksGroupRect: CGRect?
     var largestLayoutAreaRect: CGRect?
 
@@ -254,11 +254,21 @@ func findTracksGeometry(in window: AXUIElement) -> TracksGeometry {
             if tracksContentsEl == nil {
                 tracksContentsEl = el
                 tracksContentsScrollArea = currentScroll
+                // Look at direct AXLayoutArea children (e.g. 'Track 1 “Voice”') for Track 1's exact vertical bounds
+                for child in axChildren(el) {
+                    if axString(child, kAXRoleAttribute as String) == "AXLayoutArea",
+                       !axString(child, kAXDescriptionAttribute as String).isEmpty,
+                       let rect = axFrame(child), rect.height > 20 {
+                        if firstTrackRect == nil || rect.minY < firstTrackRect!.minY {
+                            firstTrackRect = rect
+                        }
+                    }
+                }
             }
         } else if lower.contains("track background") {
             if let rect = axFrame(el), rect.width > 100 && rect.height > 20 {
-                if firstTrackBgRect == nil || rect.minY < firstTrackBgRect!.minY {
-                    firstTrackBgRect = rect
+                if firstTrackRect == nil || rect.minY < firstTrackRect!.minY {
+                    firstTrackRect = rect
                 }
             }
         } else if lower == "tracks" && (role == "AXGroup" || role == "AXSplitGroup") {
@@ -302,13 +312,13 @@ func findTracksGeometry(in window: AXUIElement) -> TracksGeometry {
     }
 
     // Track 1 bar 1 target: left edge of visible Tracks Contents, vertically centered on Track 1
-    let dropX = visibleTracksRect.minX + 8
+    let dropX = visibleTracksRect.minX + 12
     let dropY: CGFloat
-    if let bg = firstTrackBgRect, bg.midY >= visibleTracksRect.minY && bg.midY <= visibleTracksRect.maxY {
-        dropY = bg.midY
+    if let tr = firstTrackRect, tr.midY >= visibleTracksRect.minY && tr.midY <= visibleTracksRect.maxY {
+        dropY = tr.midY
     } else {
-        // Track 1 sits immediately below the timeline ruler (~24-40px from top of Tracks Contents)
-        dropY = visibleTracksRect.minY + min(45, visibleTracksRect.height * 0.25)
+        // Track 1 sits immediately at the top of Tracks Contents
+        dropY = visibleTracksRect.minY + min(55, visibleTracksRect.height * 0.25)
     }
 
     let focusPoint = CGPoint(
@@ -359,178 +369,197 @@ func postKey(_ keyCode: CGKeyCode, flags: CGEventFlags = []) {
     up?.post(tap: .cghidEventTap)
 }
 
-// MARK: - Native NSDraggingSession File Dropper
-
-class FileDragView: NSView, NSDraggingSource {
-    let fileURL: URL
-    let onDragBegin: () -> Void
-    let onDragEnd: (NSDragOperation) -> Void
-    private var didStart = false
-
-    init(frame: NSRect, fileURL: URL, onDragBegin: @escaping () -> Void, onDragEnd: @escaping (NSDragOperation) -> Void) {
-        self.fileURL = fileURL
-        self.onDragBegin = onDragBegin
-        self.onDragEnd = onDragEnd
-        super.init(frame: frame)
-    }
-
-    required init?(coder: NSCoder) { fatalError() }
-
-    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
-
-    override func mouseDown(with event: NSEvent) {
-        guard !didStart else { return }
-        didStart = true
-
-        let item = NSDraggingItem(pasteboardWriter: fileURL as NSURL)
-        let icon = NSWorkspace.shared.icon(forFile: fileURL.path)
-        item.setDraggingFrame(NSRect(x: 0, y: 0, width: 32, height: 32), contents: icon)
-
-        let session = beginDraggingSession(with: [item], event: event, source: self)
-        session.animatesToStartingPositionsOnCancelOrFail = false
-    }
-
-    func draggingSession(_ session: NSDraggingSession, sourceOperationMaskFor context: NSDraggingContext) -> NSDragOperation {
-        return .copy
-    }
-
-    func draggingSession(_ session: NSDraggingSession, willBeginAt screenPoint: NSPoint) {
-        onDragBegin()
-    }
-
-    func draggingSession(_ session: NSDraggingSession, endedAt screenPoint: NSPoint, operation: NSDragOperation) {
-        onDragEnd(operation)
-    }
-}
-
 func quartzToCocoaPoint(_ p: CGPoint) -> NSPoint {
     let primaryHeight = NSScreen.screens.first?.frame.height ?? 1080
     return NSPoint(x: p.x, y: primaryHeight - p.y)
 }
 
-func performFileDrop(fileURL: URL, to dropPoint: CGPoint, startOffset: CGPoint = CGPoint(x: 90, y: 50)) -> Bool {
-    let app = NSApplication.shared
-    app.setActivationPolicy(.accessory)
+func postDragGesture(from startPoint: CGPoint, to dropPoint: CGPoint, eventNumber: Int64 = 1001, kickoffPauseUs: UInt32 = 150_000, dropPauseUs: UInt32 = 400_000) {
+    let src = CGEventSource(stateID: .hidSystemState)
 
+    if let move = CGEvent(mouseEventSource: src, mouseType: .mouseMoved, mouseCursorPosition: startPoint, mouseButton: .left) {
+        move.post(tap: .cghidEventTap)
+    }
+    usleep(80_000)
+
+    if let down = CGEvent(mouseEventSource: src, mouseType: .leftMouseDown, mouseCursorPosition: startPoint, mouseButton: .left) {
+        down.setIntegerValueField(.mouseEventNumber, value: eventNumber)
+        down.setDoubleValueField(.mouseEventPressure, value: 1.0)
+        down.post(tap: .cghidEventTap)
+    }
+    usleep(120_000)
+
+    // Small initial drag to cross drag-initiation hysteresis (Finder uses ~4-8px)
+    var prev = startPoint
+    let dx0: CGFloat = (dropPoint.x >= startPoint.x) ? 12 : -12
+    let dy0: CGFloat = (dropPoint.y >= startPoint.y) ? 6 : -6
+    let kickoff = CGPoint(x: startPoint.x + dx0, y: startPoint.y + dy0)
+    if let drag0 = CGEvent(mouseEventSource: src, mouseType: .leftMouseDragged, mouseCursorPosition: kickoff, mouseButton: .left) {
+        drag0.setIntegerValueField(.mouseEventNumber, value: eventNumber)
+        drag0.setDoubleValueField(.mouseEventPressure, value: 1.0)
+        drag0.setIntegerValueField(.mouseEventDeltaX, value: Int64(kickoff.x - prev.x))
+        drag0.setIntegerValueField(.mouseEventDeltaY, value: Int64(kickoff.y - prev.y))
+        drag0.post(tap: .cghidEventTap)
+    }
+    prev = kickoff
+    usleep(kickoffPauseUs)
+
+    let steps = 28
+    for i in 1...steps {
+        let t = CGFloat(i) / CGFloat(steps)
+        let pt = CGPoint(
+            x: kickoff.x + (dropPoint.x - kickoff.x) * t,
+            y: kickoff.y + (dropPoint.y - kickoff.y) * t
+        )
+        if let drag = CGEvent(mouseEventSource: src, mouseType: .leftMouseDragged, mouseCursorPosition: pt, mouseButton: .left) {
+            drag.setIntegerValueField(.mouseEventNumber, value: eventNumber)
+            drag.setDoubleValueField(.mouseEventPressure, value: 1.0)
+            drag.setIntegerValueField(.mouseEventDeltaX, value: Int64(pt.x - prev.x))
+            drag.setIntegerValueField(.mouseEventDeltaY, value: Int64(pt.y - prev.y))
+            drag.post(tap: .cghidEventTap)
+        }
+        prev = pt
+        usleep(18_000)
+    }
+
+    // Hold at drop target so GarageBand highlights the track and snaps to Bar 1
+    usleep(dropPauseUs)
+    if let up = CGEvent(mouseEventSource: src, mouseType: .leftMouseUp, mouseCursorPosition: dropPoint, mouseButton: .left) {
+        up.setIntegerValueField(.mouseEventNumber, value: eventNumber)
+        up.setDoubleValueField(.mouseEventPressure, value: 0.0)
+        up.post(tap: .cghidEventTap)
+    }
+}
+
+// MARK: - Finder Drag & Region Verification
+
+func countRegionsInTracks(_ window: AXUIElement) -> Int {
+    var count = 0
+    walkAX(window, maxDepth: 12) { el, _ in
+        let desc = axString(el, kAXDescriptionAttribute as String).lowercased()
+        if desc == "tracks contents" || desc.contains("tracks contents") {
+            for trackLane in axChildren(el) {
+                if !axString(trackLane, kAXDescriptionAttribute as String).isEmpty {
+                    count += axChildren(trackLane).count
+                }
+            }
+        }
+    }
+    return count
+}
+
+func setAXPosition(_ el: AXUIElement, _ point: CGPoint) {
+    var p = point
+    if let val = AXValueCreate(.cgPoint, &p) {
+        AXUIElementSetAttributeValue(el, kAXPositionAttribute as CFString, val)
+    }
+}
+
+func setAXSize(_ el: AXUIElement, _ size: CGSize) {
+    var s = size
+    if let val = AXValueCreate(.cgSize, &s) {
+        AXUIElementSetAttributeValue(el, kAXSizeAttribute as CFString, val)
+    }
+}
+
+func waitForRegionInTracks(_ window: AXUIElement, timeout: TimeInterval = 3.0) -> Int {
+    let deadline = Date().addingTimeInterval(timeout)
+    while Date() < deadline {
+        let n = countRegionsInTracks(window)
+        if n > 0 { return n }
+        usleep(200_000)
+    }
+    return countRegionsInTracks(window)
+}
+
+func performFinderDrop(fileURL: URL, to dropPoint: CGPoint, gbWindow: AXUIElement) -> (ok: Bool, diag: String, cleanupDir: URL?) {
     let savedMouseLoc = CGEvent(source: nil)?.location
 
-    let rawStart = CGPoint(x: dropPoint.x + startOffset.x, y: dropPoint.y + startOffset.y)
-    let cocoaDrop = quartzToCocoaPoint(dropPoint)
-    let targetScreen = NSScreen.screens.first { $0.frame.contains(cocoaDrop) } ?? NSScreen.screens.first
-    let startPoint: CGPoint
-    if let screen = targetScreen {
-        let primaryHeight = NSScreen.screens.first?.frame.height ?? screen.frame.height
-        let minX = screen.frame.minX + 30
-        let maxX = screen.frame.maxX - 30
-        let minY = primaryHeight - screen.frame.maxY + 30
-        let maxY = primaryHeight - screen.frame.minY - 30
-        startPoint = CGPoint(
-            x: min(max(rawStart.x, minX), maxX),
-            y: min(max(rawStart.y, minY), maxY)
-        )
-    } else {
-        startPoint = rawStart
+    // Stage a single-file folder so the file is guaranteed to be Row 1 in Finder List View
+    let tempDir = URL(fileURLWithPath: NSTemporaryDirectory())
+        .appendingPathComponent("gb-drop-\(UUID().uuidString)")
+    let stagedURL = tempDir.appendingPathComponent(fileURL.lastPathComponent)
+    do {
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        try FileManager.default.copyItem(at: fileURL, to: stagedURL)
+    } catch {
+        return (false, "stageFailed:\(error.localizedDescription)", nil)
     }
-    let winSize: CGFloat = 44
-    let cocoaStart = quartzToCocoaPoint(startPoint)
-    let winRect = NSRect(
-        x: cocoaStart.x - winSize / 2,
-        y: cocoaStart.y - winSize / 2,
-        width: winSize,
-        height: winSize
-    )
 
-    var dropAccepted = false
-    var finished = false
+    // Reveal the single file in Finder
+    NSWorkspace.shared.activateFileViewerSelecting([stagedURL])
+    usleep(700_000)
 
-    let window = NSWindow(
-        contentRect: winRect,
-        styleMask: [.borderless],
-        backing: .buffered,
-        defer: false
-    )
-    window.level = .screenSaver
-    window.isOpaque = false
-    window.backgroundColor = NSColor(white: 0.5, alpha: 0.01)
-    window.ignoresMouseEvents = false
-    window.collectionBehavior = [.canJoinAllSpaces, .ignoresCycle]
+    guard let finder = NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.finder").first else {
+        return (false, "noFinder", tempDir)
+    }
+    let finderEl = AXUIElementCreateApplication(finder.processIdentifier)
+    guard let finderWin: AXUIElement = axAttr(finderEl, kAXFocusedWindowAttribute as String)
+            ?? axAttr(finderEl, kAXMainWindowAttribute as String)
+            ?? (axAttr(finderEl, kAXWindowsAttribute as String) as [AXUIElement]?)?.first
+    else {
+        return (false, "noFinderWin", tempDir)
+    }
 
-    let dragView = FileDragView(
-        frame: NSRect(origin: .zero, size: winRect.size),
-        fileURL: fileURL,
-        onDragBegin: {
-            // Get the tiny helper window out of the way so GarageBand receives the drop cleanly
-            window.ignoresMouseEvents = true
-            window.orderOut(nil)
-        },
-        onDragEnd: { operation in
-            dropAccepted = !operation.isEmpty
-            finished = true
-            app.stop(nil)
-            // Post a dummy event so NSApp.run exits immediately
-            let dummy = NSEvent.otherEvent(
-                with: .applicationDefined,
-                location: .zero,
-                modifierFlags: [],
-                timestamp: 0,
-                windowNumber: 0,
-                context: nil,
-                subtype: 0,
-                data1: 0,
-                data2: 0
-            )
-            if let d = dummy { app.postEvent(d, atStart: true) }
-        }
-    )
-    window.contentView = dragView
-    window.orderFrontRegardless()
+    // Force List View (Cmd+2, keycode 19) so the single file is a predictable top row
+    postKey(19, flags: .maskCommand)
+    usleep(300_000)
 
-    // Drive the mouse from a background queue while NSApp runs the drag loop
-    DispatchQueue.global(qos: .userInteractive).async {
-        let src = CGEventSource(stateID: .hidSystemState)
-        usleep(180_000)
+    // Move Finder window to the bottom-right corner so GarageBand's Track 1 dropPoint is completely uncovered
+    let cocoaDrop = quartzToCocoaPoint(dropPoint)
+    let screen = NSScreen.screens.first { $0.frame.contains(cocoaDrop) } ?? NSScreen.screens.first
+    if let s = screen {
+        let primaryHeight = NSScreen.screens.first?.frame.height ?? s.frame.height
+        let winW: CGFloat = 560
+        let winH: CGFloat = 240
+        let x = s.frame.maxX - winW - 24
+        let y = (primaryHeight - s.frame.minY) - winH - 60
+        setAXSize(finderWin, CGSize(width: winW, height: winH))
+        setAXPosition(finderWin, CGPoint(x: x, y: y))
+        usleep(350_000)
+    }
 
-        // Move over the tiny drag source window and press down
-        CGEvent(mouseEventSource: src, mouseType: .mouseMoved, mouseCursorPosition: startPoint, mouseButton: .left)?.post(tap: .cghidEventTap)
-        usleep(60_000)
-        CGEvent(mouseEventSource: src, mouseType: .leftMouseDown, mouseCursorPosition: startPoint, mouseButton: .left)?.post(tap: .cghidEventTap)
-        usleep(120_000)
+    guard let winFrame = axFrame(finderWin) else { return (false, "noFinderFrame", tempDir) }
+    let fileName = stagedURL.lastPathComponent
+    let fileStem = stagedURL.deletingPathExtension().lastPathComponent
 
-        // Drag smoothly to the drop point in GarageBand
-        let steps = 20
-        for i in 1...steps {
-            let t = CGFloat(i) / CGFloat(steps)
-            let pt = CGPoint(
-                x: startPoint.x + (dropPoint.x - startPoint.x) * t,
-                y: startPoint.y + (dropPoint.y - startPoint.y) * t
-            )
-            CGEvent(mouseEventSource: src, mouseType: .leftMouseDragged, mouseCursorPosition: pt, mouseButton: .left)?.post(tap: .cghidEventTap)
-            usleep(15_000)
-        }
-
-        // Pause at drop target so GarageBand snaps to Bar 1 and highlights the lane
-        usleep(280_000)
-        CGEvent(mouseEventSource: src, mouseType: .leftMouseUp, mouseCursorPosition: dropPoint, mouseButton: .left)?.post(tap: .cghidEventTap)
-
-        // Safety timeout in case drag never ends
-        let deadline = Date().addingTimeInterval(5.0)
-        while !finished && Date() < deadline {
-            usleep(100_000)
-        }
-        if !finished {
-            DispatchQueue.main.async {
-                app.stop(nil)
+    // Find the exact filename element (never grab Finder's sidebar AXOutline rows!)
+    var itemPoint: CGPoint?
+    walkAX(finderWin, maxDepth: 16) { el, _ in
+        if itemPoint != nil { return }
+        let val = axString(el, kAXValueAttribute as String)
+        let title = axString(el, kAXTitleAttribute as String)
+        let fname = axString(el, kAXFilenameAttribute as String)
+        let desc = axString(el, kAXDescriptionAttribute as String)
+        let matches = (val == fileName || title == fileName || fname == fileName || desc == fileName
+            || val == fileStem || title == fileStem)
+        if matches {
+            if let r = axFrame(el), r.width > 5 && r.height > 5 && winFrame.intersects(r) {
+                let x = min(max(r.minX + min(24, r.width * 0.5), winFrame.minX + 10), winFrame.maxX - 10)
+                let y = min(max(r.midY, winFrame.minY + 30), winFrame.maxY - 10)
+                itemPoint = CGPoint(x: x, y: y)
             }
         }
     }
 
-    app.run()
+    guard let dragStart = itemPoint else {
+        _ = pressMenuItem(finderEl, menuTitle: "File", itemTitle: "Close Window", fallbackKey: "W")
+        return (false, "noItem(\(fileName)) in win(\(Int(winFrame.minX)),\(Int(winFrame.minY)) \(Int(winFrame.width))x\(Int(winFrame.height)))", tempDir)
+    }
+
+    postDragGesture(from: dragStart, to: dropPoint, eventNumber: 2002, kickoffPauseUs: 220_000, dropPauseUs: 500_000)
+    usleep(500_000)
+
+    // Close the temporary Finder window
+    _ = pressMenuItem(finderEl, menuTitle: "File", itemTitle: "Close Window", fallbackKey: "W")
+    usleep(250_000)
 
     if let oldLoc = savedMouseLoc {
         CGEvent(mouseEventSource: CGEventSource(stateID: .hidSystemState), mouseType: .mouseMoved, mouseCursorPosition: oldLoc, mouseButton: .left)?.post(tap: .cghidEventTap)
     }
 
-    return dropAccepted
+    let regions = waitForRegionInTracks(gbWindow, timeout: 3.0)
+    return (regions > 0, "win=(\(Int(winFrame.minX)),\(Int(winFrame.minY)) \(Int(winFrame.width))x\(Int(winFrame.height))) start=(\(Int(dragStart.x)),\(Int(dragStart.y))) regions=\(regions)", tempDir)
 }
 
 // MARK: - Subcommands
@@ -601,16 +630,15 @@ func cmdReplaceAudio(_ wavPath: String) {
     let dropGeom = findTracksGeometry(in: window)
     let fileURL = URL(fileURLWithPath: absPath)
 
-    // 4. Drop the processed audio file onto Track 1 at Bar 1
-    let accepted = performFileDrop(fileURL: fileURL, to: dropGeom.dropPoint)
-    if !accepted {
-        // Retry once slightly further right inside the Tracks Contents area
-        usleep(250_000)
-        let retryPoint = CGPoint(x: dropGeom.dropPoint.x + 18, y: dropGeom.dropPoint.y)
-        let retryAccepted = performFileDrop(fileURL: fileURL, to: retryPoint)
-        if !retryAccepted {
-            fail("GarageBand did not accept the audio drop at (\(Int(dropGeom.dropPoint.x)), \(Int(dropGeom.dropPoint.y))). The processed file is ready at: \(absPath)")
-        }
+    // 4. Drag the processed audio file from Finder onto Track 1 at Bar 1.
+    // GarageBand is App Sandboxed and requires Finder's Powerbox drag extension.
+    let f = performFinderDrop(fileURL: fileURL, to: dropGeom.dropPoint, gbWindow: window)
+    if !f.ok {
+        if let dir = f.cleanupDir { try? FileManager.default.removeItem(at: dir) }
+        fail(
+            "GarageBand did not accept the audio drop at (\(Int(dropGeom.dropPoint.x)), \(Int(dropGeom.dropPoint.y))) " +
+            "[finder: \(f.diag)]. The processed file is ready at: \(absPath)"
+        )
     }
 
     // 5. Give GarageBand time to import and generate the waveform overview, then save
@@ -618,6 +646,9 @@ func cmdReplaceAudio(_ wavPath: String) {
     gb.activate(options: [.activateAllWindows])
     usleep(200_000)
     saveProjectIfNeeded(appEl, app: gb)
+    if let dir = f.cleanupDir {
+        try? FileManager.default.removeItem(at: dir)
+    }
 }
 
 func cmdDumpAX() {
@@ -625,17 +656,22 @@ func cmdDumpAX() {
     let gb = runningGarageBand()
     let appEl = AXUIElementCreateApplication(gb.processIdentifier)
     let (window, docPath) = findProjectWindow(appEl)
-    print("Document: \(docPath ?? "<nil>")")
-    walkAX(window, maxDepth: 10) { el, depth in
+    let geom = findTracksGeometry(in: window)
+    var lines: [String] = []
+    lines.append("Document: \(docPath ?? "<nil>")")
+    lines.append("Computed tracksContentsRect: \(geom.tracksContentsRect)")
+    lines.append("Computed focusPoint: \(geom.focusPoint), dropPoint: \(geom.dropPoint)")
+    walkAX(window, maxDepth: 12) { el, depth in
         let role = axString(el, kAXRoleAttribute as String)
         let desc = axString(el, kAXDescriptionAttribute as String)
         let title = axString(el, kAXTitleAttribute as String)
         let frame = axFrame(el).map { "(\(Int($0.minX)),\(Int($0.minY)) \(Int($0.width))x\(Int($0.height)))" } ?? ""
         if !desc.isEmpty || !title.isEmpty || role == "AXLayoutArea" || role == "AXScrollArea" {
             let indent = String(repeating: "  ", count: depth)
-            print("\(indent)\(role) title=\"\(title)\" desc=\"\(desc)\" \(frame)")
+            lines.append("\(indent)\(role) title=\"\(title)\" desc=\"\(desc)\" \(frame)")
         }
     }
+    emitOutput(lines.joined(separator: "\n"))
 }
 
 // MARK: - Main

@@ -23,7 +23,13 @@ trap cleanup EXIT
 # Build GarageBandPreEdit.app in INSTALL_DIR
 UI_APP="$INSTALL_DIR/GarageBandPreEdit.app"
 UI_BIN="$UI_APP/Contents/MacOS/GarageBandPreEdit"
+# Install scripts outside ~/Documents BEFORE compiling so the binary is newer than the source
 mkdir -p "$UI_APP/Contents/MacOS"
+cp "$SCRIPT_DIR/pre-edit.sh" "$INSTALL_DIR/pre-edit.sh"
+cp "$SCRIPT_DIR/pre-edit-garageband.sh" "$INSTALL_DIR/pre-edit-garageband.sh"
+cp "$SCRIPT_DIR/garageband-ui.swift" "$INSTALL_DIR/garageband-ui.swift"
+rm -f "$INSTALL_DIR/.garageband-ui"
+
 cat > "$UI_APP/Contents/Info.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -51,12 +57,6 @@ swiftc -O -module-cache-path "${TMPDIR:-/tmp}/swift-module-cache" \
     -framework AppKit -framework ApplicationServices \
     "$SCRIPT_DIR/garageband-ui.swift" -o "$UI_BIN"
 codesign --force --deep --sign - "$UI_APP" >/dev/null 2>&1 || true
-
-# Install scripts outside ~/Documents so Apple Shortcuts can execute them
-cp "$SCRIPT_DIR/pre-edit.sh" "$INSTALL_DIR/pre-edit.sh"
-cp "$SCRIPT_DIR/pre-edit-garageband.sh" "$INSTALL_DIR/pre-edit-garageband.sh"
-cp "$SCRIPT_DIR/garageband-ui.swift" "$INSTALL_DIR/garageband-ui.swift"
-rm -f "$INSTALL_DIR/.garageband-ui"
 chmod +x "$INSTALL_DIR/pre-edit.sh" "$INSTALL_DIR/pre-edit-garageband.sh" "$UI_BIN"
 
 python3 - "$TARGET_SCRIPT" "$UNSIGNED_SHORTCUT" <<'PYEOF'
