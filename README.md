@@ -1,11 +1,9 @@
 # Compress Audio
 
-Normalize loudness, then encode to a 128 kbps MP3 with metadata and cover art.
-
-Compression (`acompressor`) is disabled in this script. The settings stay in the script as comments.
+Compress dynamic range and normalize loudness, then encode to a 128 kbps MP3 with metadata and cover art.
 
 ## Requirements
-- `ffmpeg` available in your PATH
+- `ffmpeg` and `ffprobe` available in your PATH
 - Cover image: `amerikapodden2-2000.jpg`. The path is relative to the current directory, so run the script from this directory.
 
 ## Usage
@@ -17,8 +15,9 @@ Compression (`acompressor`) is disabled in this script. The settings stay in the
 
 The script will:
 - Prompt for the episode title at the start of the run
-- Measure loudness with the `loudnorm` analysis pass (integrated loudness, loudness range, true peak)
-- Normalize to the target loudness, with a true peak limit of `-1.5 dBTP` and a loudness range target of `11 LU`:
+- Compress with `acompressor=threshold=-21dB:ratio=3:attack=10:release=100`
+- Measure loudness of the compressed audio with the `loudnorm` analysis pass (integrated loudness, loudness range, true peak)
+- Normalize to the target loudness, with a true peak limit of `-1.5 dBTP` and a loudness range target of `11 LU`, preserving the input sample rate and channels:
   - If one gain change is enough (loudnorm linear mode), apply that gain with `volume`. This skips the slow second `loudnorm` pass.
   - Otherwise run the second `loudnorm` pass in dynamic mode.
 - Encode to MP3 at 128 kbps with ID3v2.3 tags:

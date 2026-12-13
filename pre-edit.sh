@@ -5,8 +5,7 @@
 #
 # Step 1: Find silences longer than 1.2 seconds.
 # Step 2: Shorten them to 1.2 seconds, with a 10 ms crossfade at each cut, and
-#         compress with acompressor (the settings that compress-audio.sh
-#         keeps as comments).
+#         compress with acompressor (same settings as compress-audio.sh).
 # Step 3: Measure loudness with the loudnorm analysis pass.
 # Step 4: Normalize to -19 LUFS. When loudnorm would use linear mode, apply the
 #         same gain with volume. Otherwise run the second loudnorm pass.

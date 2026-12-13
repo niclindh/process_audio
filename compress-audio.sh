@@ -1,15 +1,12 @@
 #!/bin/bash
 
-# Audio Loudness Normalization Script
+# Audio Compression and Loudness Normalization Script
 # Usage: ./compress-audio.sh input.wav output.mp3 [target_lufs]
 #
-# NOTE: Compression (acompressor) is disabled. Loudness normalization
-# (loudnorm) is still active. The disabled acompressor settings stay below
-# as comments, so they can be restored later.
-#
-# Loudness is measured with the loudnorm analysis pass. When loudnorm would use
-# linear mode, the same gain is applied with volume. Otherwise the second
-# loudnorm pass runs.
+# Applies dynamic range compression (acompressor) followed by loudness
+# normalization. Loudness is measured with the loudnorm analysis pass. When
+# loudnorm would use linear mode, the same gain is applied with volume.
+# Otherwise the second loudnorm pass runs.
 
 # Check arguments
 if [ $# -lt 2 ]; then
@@ -24,6 +21,7 @@ TARGET_LUFS="${3:--19}"  # Default to -19 LUFS if not specified
 COVER_IMAGE="amerikapodden2-2000.jpg"
 TARGET_TP="-1.5"
 TARGET_LRA="11"
+COMPRESSOR="acompressor=threshold=-21dB:ratio=3:attack=10:release=100"
 
 # Ask for the episode title before any audio analysis
 read -r -p "Episode title: " EPISODE_TITLE
@@ -40,24 +38,58 @@ if [ ! -f "$INPUT_FILE" ]; then
     exit 1
 fi
 
+# Original audio format (sample rate and channels/layout).
+# The loudnorm filter upsamples to 192 kHz when it uses dynamic mode, so the
+# sample rate and channel configuration are preserved explicitly.
+SAMPLE_RATE="$(ffprobe -v error -select_streams a:0 -show_entries stream=sample_rate -of default=nw=1:nk=1 "$INPUT_FILE")"
+if ! [[ "$SAMPLE_RATE" =~ ^[0-9]+$ ]]; then
+    echo "Error: Could not determine the sample rate of '$INPUT_FILE'."
+    exit 1
+fi
+
+CHANNELS="$(ffprobe -v error -select_streams a:0 -show_entries stream=channels -of default=nw=1:nk=1 "$INPUT_FILE")"
+if ! [[ "$CHANNELS" =~ ^[0-9]+$ ]] || [ "$CHANNELS" -lt 1 ]; then
+    echo "Error: Could not determine the channel count of '$INPUT_FILE'."
+    exit 1
+fi
+
+CHANNEL_LAYOUT="$(ffprobe -v error -select_streams a:0 -show_entries stream=channel_layout -of default=nw=1:nk=1 "$INPUT_FILE")"
+if [ -n "$CHANNEL_LAYOUT" ] && [ "$CHANNEL_LAYOUT" != "unknown" ] && [ "$CHANNEL_LAYOUT" != "N/A" ]; then
+    CHANNEL_ARGS=(-ch_layout "$CHANNEL_LAYOUT")
+    CHANNEL_DESC="${CHANNEL_LAYOUT} (${CHANNELS} ch)"
+else
+    CHANNEL_ARGS=(-ac "$CHANNELS")
+    case "$CHANNELS" in
+        1) CHANNEL_DESC="mono (1 ch)" ;;
+        2) CHANNEL_DESC="stereo (2 ch)" ;;
+        *) CHANNEL_DESC="${CHANNELS} ch" ;;
+    esac
+fi
+
 echo "Analyzing audio file: $INPUT_FILE"
-echo "Target loudness: $TARGET_LUFS LUFS"
+echo "Audio format:         ${SAMPLE_RATE} Hz, ${CHANNEL_DESC}"
+echo "Target loudness:      $TARGET_LUFS LUFS"
 echo ""
 
-# Pass 1: Analysis with the loudnorm analysis pass
-# The measurement includes target_offset, which the second loudnorm pass needs
-# in dynamic mode.
-echo "Pass 1: Analyzing audio properties..."
-TEMP_OUTPUT=$(mktemp)
-TEMP_JSON=$(mktemp)
-# macOS mktemp replaces the X's only at the end of the template, so the temp
-# WAV has no .wav suffix and ffmpeg gets "-f wav".
+# Temporary files. macOS mktemp replaces the X's only at the end of the
+# template, so the temp WAV has no .wav suffix and ffmpeg gets "-f wav".
+TEMP_OUTPUT="$(mktemp)"
+TEMP_JSON="$(mktemp)"
 TEMP_NORMALIZED="$(mktemp "${TMPDIR:-/tmp}/normalized.XXXXXX")"
 
-# Compression (acompressor) is disabled. Original setting:
-# acompressor=threshold=-21dB:ratio=3:attack=10:release=100,
+cleanup() {
+    rm -f "$TEMP_OUTPUT" "$TEMP_JSON" "$TEMP_NORMALIZED"
+}
+trap cleanup EXIT
+
+# Pass 1: Compression + loudnorm analysis pass
+# The measurement includes target_offset, which the second loudnorm pass needs
+# in dynamic mode.
+echo "Pass 1: Analyzing compressed audio properties..."
 # Run FFmpeg and capture all stderr output (keep info loglevel for loudnorm JSON)
-ffmpeg -hide_banner -nostats -loglevel info -i "$INPUT_FILE" -af loudnorm=I=$TARGET_LUFS:TP=$TARGET_TP:LRA=$TARGET_LRA:print_format=json -f null - 2> "$TEMP_OUTPUT"
+ffmpeg -hide_banner -nostats -loglevel info -i "$INPUT_FILE" \
+    -af "${COMPRESSOR},loudnorm=I=${TARGET_LUFS}:TP=${TARGET_TP}:LRA=${TARGET_LRA}:print_format=json" \
+    -f null - 2> "$TEMP_OUTPUT"
 
 # Extract JSON from the output (more flexible approach)
 # Look for lines starting with { and ending with }
@@ -81,19 +113,22 @@ if [ ! -s "$TEMP_JSON" ]; then
     echo "Error: Could not extract JSON from FFmpeg output"
     echo "FFmpeg output:"
     cat "$TEMP_OUTPUT"
-    rm -f "$TEMP_OUTPUT" "$TEMP_JSON" "$TEMP_NORMALIZED"
     exit 1
 fi
 
-# Extract values from JSON - more robust parsing
-INPUT_I=$(grep '"input_i"' "$TEMP_JSON" | sed 's/.*"input_i"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/')
-INPUT_LRA=$(grep '"input_lra"' "$TEMP_JSON" | sed 's/.*"input_lra"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/')
-INPUT_TP=$(grep '"input_tp"' "$TEMP_JSON" | sed 's/.*"input_tp"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/')
-INPUT_THRESH=$(grep '"input_thresh"' "$TEMP_JSON" | sed 's/.*"input_thresh"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/')
-TARGET_OFFSET=$(grep '"target_offset"' "$TEMP_JSON" | sed 's/.*"target_offset"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/')
+# Extract values from JSON
+json_value() {
+    grep "\"$1\"" "$TEMP_JSON" | sed "s/.*\"$1\"[[:space:]]*:[[:space:]]*\"\([^\"]*\)\".*/\1/"
+}
+INPUT_I="$(json_value input_i)"
+INPUT_LRA="$(json_value input_lra)"
+INPUT_TP="$(json_value input_tp)"
+INPUT_THRESH="$(json_value input_thresh)"
+TARGET_OFFSET="$(json_value target_offset)"
 
 # Validate extracted values
-if [ -z "$INPUT_I" ] || [ -z "$INPUT_LRA" ] || [ -z "$INPUT_TP" ] || [ -z "$INPUT_THRESH" ] || [ -z "$TARGET_OFFSET" ]; then
+NUMBER_RE='^-?[0-9]+([.][0-9]+)?$'
+if ! [[ "$INPUT_I" =~ $NUMBER_RE && "$INPUT_LRA" =~ $NUMBER_RE && "$INPUT_TP" =~ $NUMBER_RE && "$INPUT_THRESH" =~ $NUMBER_RE && "$TARGET_OFFSET" =~ $NUMBER_RE ]]; then
     echo "Error: Failed to extract all required values from JSON"
     echo "Extracted values:"
     echo "  INPUT_I: '$INPUT_I'"
@@ -101,7 +136,6 @@ if [ -z "$INPUT_I" ] || [ -z "$INPUT_LRA" ] || [ -z "$INPUT_TP" ] || [ -z "$INPU
     echo "  INPUT_TP: '$INPUT_TP'"
     echo "  INPUT_THRESH: '$INPUT_THRESH'"
     echo "  TARGET_OFFSET: '$TARGET_OFFSET'"
-    rm -f "$TEMP_OUTPUT" "$TEMP_JSON" "$TEMP_NORMALIZED"
     exit 1
 fi
 
@@ -114,36 +148,36 @@ LINEAR="$(awk -v g="$GAIN" -v tp="$INPUT_TP" -v lra="$INPUT_LRA" -v ttp="$TARGET
 
 echo "Measured: I=${INPUT_I} LUFS, LRA=${INPUT_LRA} LU, TP=${INPUT_TP} dBTP"
 
-# Pass 2: Normalization
+# Pass 2: Compression and loudness normalization
 if [ "$LINEAR" = "1" ]; then
     # Linear mode is one gain change. volume applies it at the input sample
     # rate, without loudnorm's resampling to 192 kHz.
-    echo "Pass 2: Applying linear loudness normalization (${GAIN} dB)..."
+    echo "Pass 2: Applying compression and linear loudness normalization (${GAIN} dB)..."
     ffmpeg -hide_banner -loglevel error -y -i "$INPUT_FILE" \
-        -af "volume=${GAIN}dB" \
-        -f wav "$TEMP_NORMALIZED"
+        -af "${COMPRESSOR},volume=${GAIN}dB" \
+        -ar "$SAMPLE_RATE" "${CHANNEL_ARGS[@]}" \
+        -c:a pcm_f32le -rf64 auto -f wav "$TEMP_NORMALIZED"
 else
-    echo "Pass 2: Applying dynamic loudness normalization (loudnorm)..."
+    echo "Pass 2: Applying compression and dynamic loudness normalization (loudnorm)..."
     ffmpeg -hide_banner -loglevel error -y -i "$INPUT_FILE" \
-        -af loudnorm=I=$TARGET_LUFS:TP=$TARGET_TP:LRA=$TARGET_LRA:measured_I=$INPUT_I:measured_LRA=$INPUT_LRA:measured_TP=$INPUT_TP:measured_thresh=$INPUT_THRESH:offset=$TARGET_OFFSET \
-        -f wav "$TEMP_NORMALIZED"
+        -af "${COMPRESSOR},loudnorm=I=${TARGET_LUFS}:TP=${TARGET_TP}:LRA=${TARGET_LRA}:measured_I=${INPUT_I}:measured_LRA=${INPUT_LRA}:measured_TP=${INPUT_TP}:measured_thresh=${INPUT_THRESH}:offset=${TARGET_OFFSET}" \
+        -ar "$SAMPLE_RATE" "${CHANNEL_ARGS[@]}" \
+        -c:a pcm_f32le -rf64 auto -f wav "$TEMP_NORMALIZED"
 fi
 
-# Check if normalization was successful
+# Check if compression and normalization were successful
 if [ $? -eq 0 ]; then
     echo ""
-    echo "✓ Normalization complete!"
+    echo "✓ Compression and normalization complete!"
     echo "Target loudness: $TARGET_LUFS LUFS"
 else
-    echo "✗ Error: Normalization failed"
-    rm -f "$TEMP_OUTPUT" "$TEMP_JSON" "$TEMP_NORMALIZED"
+    echo "✗ Error: Compression or normalization failed"
     exit 1
 fi
 
 # Pass 3: Encode MP3 with metadata and cover art
 if [ ! -f "$COVER_IMAGE" ]; then
     echo "Error: Cover image '$COVER_IMAGE' not found!"
-    rm -f "$TEMP_OUTPUT" "$TEMP_JSON" "$TEMP_NORMALIZED"
     exit 1
 fi
 
@@ -164,9 +198,5 @@ if [ $? -eq 0 ]; then
     echo "Output file: $OUTPUT_FILE"
 else
     echo "✗ Error: MP3 encoding failed"
-    rm -f "$TEMP_OUTPUT" "$TEMP_JSON" "$TEMP_NORMALIZED"
     exit 1
 fi
-
-# Cleanup
-rm -f "$TEMP_OUTPUT" "$TEMP_JSON" "$TEMP_NORMALIZED"
